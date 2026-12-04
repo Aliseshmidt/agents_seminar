@@ -1,4 +1,5 @@
 import json
+import re
 from dataclasses import dataclass, field
 
 from agents import (
@@ -29,6 +30,12 @@ class Plan(BaseModel):
         return steps
 
 
+def parse_plan(text: str) -> Plan:
+    steps = re.findall(r"<step>\s*(.*?)\s*</step>", text, flags=re.DOTALL)
+    # A plain-text reply can still be executed as one bounded step.
+    return Plan(steps=[step.strip() for step in (steps or [text]) if step.strip()][:MAX_PLAN_STEPS])
+
+
 @dataclass
 class ExecutionState:
     plan: Plan
@@ -55,10 +62,10 @@ async def run_plan_and_execute(
         name="travel_planner",
         tools=[],
         mcp_servers=[],
-        output_type=Plan,
         instructions=(
             "Составь короткий план ответа помощника по путешествиям. "
-            'Верни JSON-объект вида {"steps": ["шаг 1", "шаг 2"]}. '
+            "Ответь обычным текстом: каждый шаг внутри <step>...</step>, "
+            "без вступления. Например: <step>Уточнить даты</step>. "
             "Учитывай весь диалог и уже найденные варианты. "
             "Верни от одного до трёх конкретных шагов в порядке зависимостей. "
             "Каждый шаг должен помогать выполнить текущий запрос, "
@@ -71,7 +78,7 @@ async def run_plan_and_execute(
     planned = await Runner.run(
         planner, dialogue, max_turns=max_turns, run_config=run_config
     )
-    state = ExecutionState(plan=planned.final_output)
+    state = ExecutionState(plan=parse_plan(str(planned.final_output)))
     # Keep the immutable plan both in workflow state and in the Langfuse trace.
     with custom_span("saved_travel_plan", data=state.plan.model_dump()):
         pass

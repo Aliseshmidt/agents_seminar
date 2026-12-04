@@ -13,6 +13,8 @@ from travel_agent.patterns.bounded import TOTAL_TOOL_CHARS, limit_tool_context
 
 
 def result(text, inputs=None):
+    if isinstance(text, plan_and_execute.Plan):
+        text = "".join(f"<step>{step}</step>" for step in text.steps)
     return SimpleNamespace(
         final_output=text,
         to_input_list=lambda: [
@@ -159,7 +161,7 @@ class ImplementedWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(third["previous_results"]), 2)
         self.assertEqual(combined["plan"], steps)
         self.assertEqual(len(combined["results"]), 3)
-        self.assertIn("json", run.await_args_list[0].args[0].instructions.lower())
+        self.assertIsNone(run.await_args_list[0].args[0].output_type)
         self.assertEqual(run.await_args_list[0].args[0].mcp_servers, [])
         self.assertEqual(run.await_args_list[0].args[0].tools, [])
         self.assertEqual(run.await_args_list[4].args[0].tools, [])
@@ -243,6 +245,13 @@ class ImplementedWorkflowTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("сокращён", compact["output"])
             self.assertTrue(compact["output"].endswith("https://source.example/hotel"))
             self.assertGreater(len(original["output"]), len(compact["output"]))
+
+    def test_plain_plan_protocol_and_unformatted_fallback(self):
+        plan = plan_and_execute.parse_plan("<step>Билеты</step>\n<step>Отель</step>")
+        self.assertEqual(plan.steps, ["Билеты", "Отель"])
+        self.assertEqual(plan_and_execute.parse_plan("Уточнить даты").steps, ["Уточнить даты"])
+        with self.assertRaises(ValueError):
+            plan_and_execute.parse_plan("   ")
 
     def test_plan_size_is_bounded(self):
         with self.assertRaises(ValueError):
