@@ -3,6 +3,7 @@ import json
 from agents import Agent, RunConfig, Runner, Session
 from agents.mcp import MCPServer
 
+from travel_agent.patterns.bounded import bound_tool_items, run_tool_phase
 from travel_agent.patterns.react import create_react_agent
 
 AGENT_NAME = "reflection_travel_agent"
@@ -25,7 +26,7 @@ async def run_reflection(
     history = await session.get_items()
     user_turn = {"role": "user", "content": message}
     author = agent.clone(name="reflection_author")
-    draft = await Runner.run(
+    draft = await run_tool_phase(
         author, [*history, user_turn], max_turns=max_turns, run_config=run_config
     )
     critic = agent.clone(
@@ -45,11 +46,11 @@ async def run_reflection(
         ),
     )
     for _ in range(MAX_REFLECTION_ROUNDS):
-        evidence = [
+        evidence = bound_tool_items([
             item
             for item in draft.to_input_list()
             if item.get("type") == "function_call_output"
-        ]
+        ])
         review = await Runner.run(
             critic,
             json.dumps(
@@ -67,7 +68,7 @@ async def run_reflection(
         critique = str(review.final_output).strip()
         if critique.upper() == "OK":
             break
-        draft = await Runner.run(
+        draft = await run_tool_phase(
             author,
             [
                 *draft.to_input_list(),

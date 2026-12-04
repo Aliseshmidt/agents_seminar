@@ -1,10 +1,17 @@
 import json
 from dataclasses import dataclass, field
 
-from agents import Agent, RunConfig, Runner, Session, custom_span
+from agents import (
+    Agent,
+    RunConfig,
+    Runner,
+    Session,
+    custom_span,
+)
 from agents.mcp import MCPServer
 from pydantic import BaseModel, field_validator
 
+from travel_agent.patterns.bounded import run_tool_phase
 from travel_agent.patterns.react import create_react_agent
 
 AGENT_NAME = "plan_and_execute_travel_agent"
@@ -51,6 +58,7 @@ async def run_plan_and_execute(
         output_type=Plan,
         instructions=(
             "Составь короткий план ответа помощника по путешествиям. "
+            'Верни JSON-объект вида {"steps": ["шаг 1", "шаг 2"]}. '
             "Учитывай весь диалог и уже найденные варианты. "
             "Верни от одного до трёх конкретных шагов в порядке зависимостей. "
             "Каждый шаг должен помогать выполнить текущий запрос, "
@@ -76,11 +84,12 @@ async def run_plan_and_execute(
             "Выполни только текущий шаг, сохраняя исходные ограничения. "
             "Используй нужные MCP-инструменты, не повторяй готовые поиски. "
             "Верни конкретный результат шага с источниками, ценами и условиями "
-            "или честно укажи, какие сведения получить не удалось."
+            "или честно укажи, какие сведения получить не удалось. "
+            "Пиши как ответ пользователю, без служебных пометок о выполнении шага."
         ),
     )
     for step in state.plan.steps:
-        result = await Runner.run(
+        result = await run_tool_phase(
             executor,
             json.dumps(
                 {"dialogue": dialogue, "step": step, "previous_results": state.results},
@@ -91,34 +100,37 @@ async def run_plan_and_execute(
             run_config=run_config,
         )
         state.results.append({"step": step, "result": str(result.final_output)})
-    composer = agent.clone(
-        name="travel_composer",
-        mcp_servers=[],
-        tools=[],
-        instructions=(
-            str(agent.instructions)
-            + "\nСобери один итоговый ответ по исходному диалогу, сохранённому "
-            "плану и результатам шагов. Нового поиска не выполняй. "
-            "Сохрани важные ограничения, ссылки и пояснения к ценам. "
-            "Проверь общую сумму; не превращай неизвестные расходы в ноль. "
-            "Если нужны уточнения, задай только необходимые вопросы. "
-            "Не показывай пользователю внутренний план и служебные отчёты."
-        ),
-    )
-    final = await Runner.run(
-        composer,
-        json.dumps(
-            {
-                "dialogue": dialogue,
-                "plan": state.plan.steps,
-                "results": state.results,
-            },
-            ensure_ascii=False,
-            default=str,
-        ),
-        max_turns=max_turns,
-        run_config=run_config,
-    )
-    answer = str(final.final_output)
+    if len(state.results) == 1:
+        answer = state.results[0]["result"]
+    else:
+        composer = agent.clone(
+            name="travel_composer",
+            mcp_servers=[],
+            tools=[],
+            instructions=(
+                str(agent.instructions)
+                + "\nСобери один итоговый ответ по исходному диалогу, сохранённому "
+                "плану и результатам шагов. Нового поиска не выполняй. "
+                "Сохрани важные ограничения, ссылки и пояснения к ценам. "
+                "Проверь общую сумму; не превращай неизвестные расходы в ноль. "
+                "Если нужны уточнения, задай только необходимые вопросы. "
+                "Не показывай пользователю внутренний план и служебные отчёты."
+            ),
+        )
+        final = await Runner.run(
+            composer,
+            json.dumps(
+                {
+                    "dialogue": dialogue,
+                    "plan": state.plan.steps,
+                    "results": state.results,
+                },
+                ensure_ascii=False,
+                default=str,
+            ),
+            max_turns=max_turns,
+            run_config=run_config,
+        )
+        answer = str(final.final_output)
     await session.add_items([user_turn, {"role": "assistant", "content": answer}])
     return answer

@@ -5,9 +5,11 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import agents
 from agents.mcp import MCPServer
+from agents.run_config import ModelInputData
 
 from travel_agent import runner
 from travel_agent.patterns import plan_and_execute, reflection
+from travel_agent.patterns.bounded import TOTAL_TOOL_CHARS, limit_tool_context
 
 
 def result(text, inputs=None):
@@ -157,12 +159,90 @@ class ImplementedWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(third["previous_results"]), 2)
         self.assertEqual(combined["plan"], steps)
         self.assertEqual(len(combined["results"]), 3)
+        self.assertIn("json", run.await_args_list[0].args[0].instructions.lower())
         self.assertEqual(run.await_args_list[0].args[0].mcp_servers, [])
         self.assertEqual(run.await_args_list[0].args[0].tools, [])
         self.assertEqual(run.await_args_list[4].args[0].tools, [])
         self.assertEqual(run.await_args_list[4].args[0].mcp_servers, [])
         self.assertEqual(len(await self.session.get_items()), 3)
         self.assert_settings(run.await_args_list, root)
+
+    async def test_single_step_plan_needs_no_extra_composer_call(self):
+        root = plan_and_execute.create_plan_and_execute_agent(self.servers, "test-model")
+        with patch.object(
+            agents.Runner,
+            "run",
+            AsyncMock(side_effect=[
+                result(plan_and_execute.Plan(steps=["Уточнить даты"])),
+                result("Какие даты поездки?"),
+            ]),
+        ) as run:
+            answer = await runner.run_agent(
+                root, "Нужны билеты", self.session, tracing_disabled=True
+            )
+        self.assertEqual(answer, "Какие даты поездки?")
+        self.assertEqual(run.await_count, 2)
+        self.assertEqual((await self.session.get_items())[-1]["content"], answer)
+
+    async def test_executor_limit_keeps_tool_evidence_and_finishes_without_search(self):
+        root = plan_and_execute.create_plan_and_execute_agent(self.servers, "test-model")
+        evidence = {"type": "function_call_output", "call_id": "search-1", "output": "Hotel: 300 EUR"}
+        failure = agents.MaxTurnsExceeded("limit")
+        failure.run_data = SimpleNamespace(
+            input=[{"role": "user", "content": "Нужен отель, бюджет 500 евро"}],
+            new_items=[SimpleNamespace(to_input_item=lambda: evidence)],
+        )
+        with patch.object(
+            agents.Runner, "run", AsyncMock(side_effect=[
+                result(plan_and_execute.Plan(steps=["Найти отель"])),
+                failure,
+                result("Найден отель за 300 евро. Условия отмены неизвестны."),
+            ]),
+        ) as run:
+            answer = await runner.run_agent(root, "Нужен отель", self.session, tracing_disabled=True)
+        self.assertIn("300 евро", answer)
+        self.assertEqual(run.await_count, 3)
+        final_call = run.await_args_list[2]
+        self.assertIn(evidence, final_call.args[1])
+        self.assertEqual(final_call.args[0].tools, [])
+        self.assertEqual(final_call.args[0].mcp_servers, [])
+        self.assertEqual(final_call.kwargs["max_turns"], 1)
+        self.assert_settings(run.await_args_list, root)
+
+    async def test_reflection_limit_preserves_evidence_for_critic(self):
+        root = reflection.create_reflection_agent(self.servers, "test-model")
+        evidence = {"type": "function_call_output", "output": "Hotel: 300 EUR"}
+        failure = agents.MaxTurnsExceeded("limit")
+        failure.run_data = SimpleNamespace(
+            input=[{"role": "user", "content": "Нужен отель"}],
+            new_items=[SimpleNamespace(to_input_item=lambda: evidence)],
+        )
+        with patch.object(agents.Runner, "run", AsyncMock(side_effect=[
+            failure, result("Найден отель за 300 евро.", [evidence]), result("OK"),
+        ])) as run:
+            answer = await runner.run_agent(root, "Нужен отель", self.session, tracing_disabled=True)
+        self.assertIn("300 евро", answer)
+        self.assertEqual(run.await_count, 3)
+        critique_input = json.loads(run.await_args_list[2].args[1])
+        self.assertEqual(critique_input["tool_results"], [evidence])
+        self.assertEqual(run.await_args_list[1].args[0].tools, [])
+        self.assert_settings(run.await_args_list, root)
+
+    def test_large_tool_context_is_bounded_without_mutating_sources(self):
+        question = {"role": "user", "content": "Нас двое, бюджет 900 евро"}
+        outputs = [{"type": "function_call_output", "call_id": str(i),
+                    "output": "Данные" * 10_000 + "https://source.example/hotel"} for i in range(10)]
+        data = SimpleNamespace(model_data=ModelInputData(
+            input=[question, *outputs], instructions="Сохраняй ограничения"))
+        limited = limit_tool_context(data)
+        self.assertEqual(limited.instructions, data.model_data.instructions)
+        self.assertEqual(limited.input[0], question)
+        self.assertLessEqual(sum(len(x["output"]) for x in limited.input[1:]), TOTAL_TOOL_CHARS)
+        for original, compact in zip(outputs, limited.input[1:]):
+            self.assertEqual(compact["call_id"], original["call_id"])
+            self.assertIn("сокращён", compact["output"])
+            self.assertTrue(compact["output"].endswith("https://source.example/hotel"))
+            self.assertGreater(len(original["output"]), len(compact["output"]))
 
     def test_plan_size_is_bounded(self):
         with self.assertRaises(ValueError):

@@ -3,6 +3,7 @@ from agents import Agent, Session
 from agents.run import DEFAULT_MAX_TURNS
 
 from travel_agent.patterns import plan_and_execute, reflection
+from travel_agent.patterns.bounded import limit_tool_context
 
 
 async def run_agent(
@@ -20,6 +21,7 @@ async def run_agent(
     }
     if workflow := workflows.get(getattr(agent, "name", None)):
         config = agents.RunConfig(
+            call_model_input_filter=limit_tool_context,
             tracing_disabled=tracing_disabled,
             group_id=session.session_id,
         )
